@@ -1,0 +1,590 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform PC {
+    vec4 camPos;        // xyz = position
+    vec4 camForward;    // xyz = forward
+    vec4 camRight;      // xyz = right
+    vec4 camUp;         // xyz = up
+    ivec4 meta;         // x=width y=height z=frameCount w=maxBounces
+    vec4 camParams;     // x=fovY(rad) y=aspect z=saturation w=tonemapMode(0=none,1=ACES,2=AgX)
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    float nodes[];      // 8 floats per node: minX,minY,minZ,leftFirst,maxX,maxY,maxZ,encodedCount
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer PrimIndices {
+    int primIdx[];      // maps BVH leaf slot → triangle index
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer Triangles {
+    float tris[];       // 28 floats per tri: v0(8) v1(8) v2(8) matIdx(1) + pad(3)
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer Materials {
+    float mats[];       // 8 per mat: diffuseRGB roughness | metallic emissiveRGB pad
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer Lights {
+    float lights[];     // 16 per light: type,intensity,radius,cone | posXYZ 0 | dirXYZ 0 | colRGB 0
+};
+
+layout(set = 0, binding = 5, rgba32f) uniform image2D outputImage;
+
+layout(std430, set = 0, binding = 6) readonly buffer MatMeta {
+    int matMeta[];      // 4 ints per mat: texelOffset, texWidth, texHeight, pad
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer Texels {
+    uint texels[];      // packed RGBA8 texels for every material
+};
+
+layout(set = 0, binding = 8) uniform samplerCube envCubemap;
+
+// ── constants ──────────────────────────────────────────────
+#define PI 3.14159265
+#define EPS 0.001
+#define RR_START 3
+#define MAX_STACK 64
+
+// ── Halton ─────────────────────────────────────────────────
+float halton(int index, int base) {
+    float f = 1.0, r = 0.0;
+    int i = index + 1;
+    while (i > 0) {
+        f /= float(base);
+        r += f * float(i % base);
+        i /= base;
+    }
+    return r;
+}
+
+// ── hash for per-sample random ─────────────────────────────
+uint pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand(inout uint seed) {
+    seed = pcg(seed);
+    return float(seed) / 4294967295.0;
+}
+
+// ── BVH traversal ──────────────────────────────────────────
+float slabTest(float ox, float oy, float oz, float ix, float iy, float iz,
+               float nX, float nY, float nZ, float xX, float xY, float xZ) {
+    float t1, t2, tmin, tmax;
+    t1=(nX-ox)*ix; t2=(xX-ox)*ix; tmin=min(t1,t2); tmax=max(t1,t2);
+    t1=(nY-oy)*iy; t2=(xY-oy)*iy; tmin=max(tmin,min(t1,t2)); tmax=min(tmax,max(t1,t2));
+    if(tmin>tmax) return -1.0;
+    t1=(nZ-oz)*iz; t2=(xZ-oz)*iz; tmin=max(tmin,min(t1,t2)); tmax=min(tmax,max(t1,t2));
+    if(tmin>tmax) return -1.0;
+    return tmax < 0.0 ? -1.0 : max(tmin, 0.0);
+}
+
+struct Hit {
+    float t;
+    int triIdx;
+    float u, v, w;
+};
+
+Hit traverseBVH(float ox, float oy, float oz, float dx, float dy, float dz) {
+    Hit h;
+    h.t = 1e30;
+    h.triIdx = -1;
+    h.u = h.v = h.w = 0.0;
+
+    float invDx = abs(dx) > 1e-20 ? 1.0 / dx : (dx < 0.0 ? 1e30 : -1e30);
+    float invDy = abs(dy) > 1e-20 ? 1.0 / dy : (dy < 0.0 ? 1e30 : -1e30);
+    float invDz = abs(dz) > 1e-20 ? 1.0 / dz : (dz < 0.0 ? 1e30 : -1e30);
+
+    int stack[MAX_STACK];
+    int sp = 0;
+    stack[sp++] = 0; // root
+
+    while (sp > 0) {
+        int idx = stack[--sp];
+        int off = idx * 8;
+        float nMinX = nodes[off], nMinY = nodes[off+1], nMinZ = nodes[off+2];
+        int   leftFirst = floatBitsToInt(nodes[off+3]);
+        float nMaxX = nodes[off+4], nMaxY = nodes[off+5], nMaxZ = nodes[off+6];
+        int   encCount  = floatBitsToInt(nodes[off+7]);
+
+        // AABB slab test
+        float t1, t2, tmin, tmax;
+        t1 = (nMinX - ox) * invDx; t2 = (nMaxX - ox) * invDx;
+        tmin = min(t1, t2);         tmax = max(t1, t2);
+        t1 = (nMinY - oy) * invDy; t2 = (nMaxY - oy) * invDy;
+        tmin = max(tmin, min(t1, t2)); tmax = min(tmax, max(t1, t2));
+        if (tmin > tmax) continue;
+        t1 = (nMinZ - oz) * invDz; t2 = (nMaxZ - oz) * invDz;
+        tmin = max(tmin, min(t1, t2)); tmax = min(tmax, max(t1, t2));
+        if (tmin > tmax || tmax < 0.0 || tmin > h.t) continue;
+
+        if (encCount > 0) {
+            // leaf
+            int count = encCount;
+            for (int i = 0; i < count; i++) {
+                int pi = primIdx[leftFirst + i];
+                int to = pi * 28;
+                float v0x = tris[to],    v0y = tris[to+1],  v0z = tris[to+2];
+                float v1x = tris[to+8],  v1y = tris[to+9],  v1z = tris[to+10];
+                float v2x = tris[to+16], v2y = tris[to+17], v2z = tris[to+18];
+
+                float e1x = v1x-v0x, e1y = v1y-v0y, e1z = v1z-v0z;
+                float e2x = v2x-v0x, e2y = v2y-v0y, e2z = v2z-v0z;
+                float px = dy*e2z - dz*e2y;
+                float py = dz*e2x - dx*e2z;
+                float pz = dx*e2y - dy*e2x;
+                float det = e1x*px + e1y*py + e1z*pz;
+                if (det > -1e-5 && det < 1e-5) continue;
+                float invDet = 1.0 / det;
+                float tx = ox - v0x, ty = oy - v0y, tz = oz - v0z;
+                float u = (tx*px + ty*py + tz*pz) * invDet;
+                if (u < -1e-5 || u > 1.0+1e-5) continue;
+                float qx = ty*e1z - tz*e1y;
+                float qy = tz*e1x - tx*e1z;
+                float qz = tx*e1y - ty*e1x;
+                float v = (dx*qx + dy*qy + dz*qz) * invDet;
+                if (v < -1e-5 || u+v > 1.0+1e-5) continue;
+                float t = (e2x*qx + e2y*qy + e2z*qz) * invDet;
+                if (t > 1e-5 && t < h.t) {
+                    h.t = t;
+                    h.triIdx = pi;
+                    h.u = u;
+                    h.v = v;
+                    h.w = 1.0 - u - v;
+                }
+            }
+        } else {
+            // internal: encCount < 0 → rightChild = -(encCount+1)
+            int leftChild = leftFirst;
+            int rightChild = -(encCount + 1);
+
+            int lo = leftChild * 8;
+            float lMinX = nodes[lo], lMinY = nodes[lo+1], lMinZ = nodes[lo+2];
+            float lMaxX = nodes[lo+4], lMaxY = nodes[lo+5], lMaxZ = nodes[lo+6];
+            float tL = slabTest(ox,oy,oz, invDx,invDy,invDz, lMinX,lMinY,lMinZ, lMaxX,lMaxY,lMaxZ);
+
+            int ro = rightChild * 8;
+            float rMinX = nodes[ro], rMinY = nodes[ro+1], rMinZ = nodes[ro+2];
+            float rMaxX = nodes[ro+4], rMaxY = nodes[ro+5], rMaxZ = nodes[ro+6];
+            float tR = slabTest(ox,oy,oz, invDx,invDy,invDz, rMinX,rMinY,rMinZ, rMaxX,rMaxY,rMaxZ);
+
+            if (tL > tR) { int tmp = leftChild; leftChild = rightChild; rightChild = tmp; float tt = tL; tL = tR; tR = tt; }
+            if (tR >= 0.0 && tR < h.t) stack[sp++] = rightChild;
+            if (tL >= 0.0 && tL < h.t) stack[sp++] = leftChild;
+        }
+    }
+    return h;
+}
+
+// ── shadow test ────────────────────────────────────────────
+bool shadowTest(float ox, float oy, float oz, float dx, float dy, float dz, float maxDist) {
+    float invDx = abs(dx) > 1e-20 ? 1.0/dx : (dx<0.0?1e30:-1e30);
+    float invDy = abs(dy) > 1e-20 ? 1.0/dy : (dy<0.0?1e30:-1e30);
+    float invDz = abs(dz) > 1e-20 ? 1.0/dz : (dz<0.0?1e30:-1e30);
+    int stack[MAX_STACK];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        int idx = stack[--sp];
+        int off = idx * 8;
+        float t1, t2, tmin, tmax;
+        t1 = (nodes[off]   - ox) * invDx; t2 = (nodes[off+4] - ox) * invDx;
+        tmin = min(t1, t2); tmax = max(t1, t2);
+        t1 = (nodes[off+1] - oy) * invDy; t2 = (nodes[off+5] - oy) * invDy;
+        tmin = max(tmin, min(t1, t2)); tmax = min(tmax, max(t1, t2));
+        if (tmin > tmax) continue;
+        t1 = (nodes[off+2] - oz) * invDz; t2 = (nodes[off+6] - oz) * invDz;
+        tmin = max(tmin, min(t1, t2)); tmax = min(tmax, max(t1, t2));
+        if (tmin > tmax || tmax < 0.0 || tmin > maxDist) continue;
+        int leftFirst = floatBitsToInt(nodes[off+3]);
+        int encCount  = floatBitsToInt(nodes[off+7]);
+        if (encCount > 0) {
+            int count = encCount;
+            for (int i = 0; i < count; i++) {
+                int pi = primIdx[leftFirst + i];
+                int to = pi * 28;
+                float v0x=tris[to], v0y=tris[to+1], v0z=tris[to+2];
+                float v1x=tris[to+8], v1y=tris[to+9], v1z=tris[to+10];
+                float v2x=tris[to+16],v2y=tris[to+17],v2z=tris[to+18];
+                float e1x=v1x-v0x, e1y=v1y-v0y, e1z=v1z-v0z;
+                float e2x=v2x-v0x, e2y=v2y-v0y, e2z=v2z-v0z;
+                float ppx=dy*e2z-dz*e2y, ppy=dz*e2x-dx*e2z, ppz=dx*e2y-dy*e2x;
+                float det=e1x*ppx+e1y*ppy+e1z*ppz;
+                if(det>-1e-5&&det<1e-5)continue;
+                float invDet=1.0/det;
+                float tx=ox-v0x,ty=oy-v0y,tz=oz-v0z;
+                float uu=(tx*ppx+ty*ppy+tz*ppz)*invDet;
+                if(uu<-1e-5||uu>1.0+1e-5)continue;
+                float qx=ty*e1z-tz*e1y, qy=tz*e1x-tx*e1z, qz=tx*e1y-ty*e1x;
+                float vv=(dx*qx+dy*qy+dz*qz)*invDet;
+                if(vv<-1e-5||uu+vv>1.0+1e-5)continue;
+                float t=(e2x*qx+e2y*qy+e2z*qz)*invDet;
+                if(t>1e-5 && t<maxDist) return true;
+            }
+        } else {
+            int leftChild = leftFirst, rightChild = -(encCount+1);
+            if (sp < MAX_STACK-1) { stack[sp++] = leftChild; stack[sp++] = rightChild; }
+        }
+    }
+    return false;
+}
+
+// ── material helpers ───────────────────────────────────────
+vec3 getAlbedo(int matIdx) {
+    int moff = matIdx * 4;
+    int toff = matMeta[moff];
+    int tw = max(matMeta[moff + 1], 1);
+    int th = max(matMeta[moff + 2], 1);
+    int texelCount = tw * th;
+    if (texelCount <= 1) {
+        int off = matIdx * 8;
+        return vec3(mats[off], mats[off+1], mats[off+2]);
+    }
+
+    int off = matIdx * 8;
+    vec3 fallback = vec3(mats[off], mats[off+1], mats[off+2]);
+
+    return fallback;
+}
+
+vec3 sampleMaterialDiffuse(int matIdx, vec2 uv) {
+    int moff = matIdx * 4;
+    int toff = matMeta[moff];
+    int tw = max(matMeta[moff + 1], 1);
+    int th = max(matMeta[moff + 2], 1);
+    int texelCount = tw * th;
+    int off = matIdx * 8;
+    vec3 fallback = vec3(mats[off], mats[off+1], mats[off+2]);
+    if (texelCount <= 1) return fallback;
+
+    uv = fract(uv);
+    float fx = uv.x * float(tw) - 0.5;
+    float fy = uv.y * float(th) - 0.5;
+    int x0 = int(floor(fx));
+    int y0 = int(floor(fy));
+    float tx = fx - floor(fx);
+    float ty = fy - floor(fy);
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    x0 = (x0 % tw + tw) % tw;
+    y0 = (y0 % th + th) % th;
+    x1 = (x1 % tw + tw) % tw;
+    y1 = (y1 % th + th) % th;
+    uint c00 = texels[toff + y0 * tw + x0];
+    uint c10 = texels[toff + y0 * tw + x1];
+    uint c01 = texels[toff + y1 * tw + x0];
+    uint c11 = texels[toff + y1 * tw + x1];
+    vec3 p00 = vec3(float(c00 & 255u), float((c00 >> 8) & 255u), float((c00 >> 16) & 255u)) / 255.0;
+    vec3 p10 = vec3(float(c10 & 255u), float((c10 >> 8) & 255u), float((c10 >> 16) & 255u)) / 255.0;
+    vec3 p01 = vec3(float(c01 & 255u), float((c01 >> 8) & 255u), float((c01 >> 16) & 255u)) / 255.0;
+    vec3 p11 = vec3(float(c11 & 255u), float((c11 >> 8) & 255u), float((c11 >> 16) & 255u)) / 255.0;
+    vec3 srgb = mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+    return vec3(
+        srgb.r <= 0.04045 ? srgb.r / 12.92 : pow((srgb.r + 0.055) / 1.055, 2.4),
+        srgb.g <= 0.04045 ? srgb.g / 12.92 : pow((srgb.g + 0.055) / 1.055, 2.4),
+        srgb.b <= 0.04045 ? srgb.b / 12.92 : pow((srgb.b + 0.055) / 1.055, 2.4)
+    );
+}
+float getRoughness(int matIdx) { return max(mats[matIdx*8+3], 0.04); }
+float getMetallic(int matIdx)  { return mats[matIdx*8+4]; }
+vec3 getEmissive(int matIdx)   { int o=matIdx*8; return vec3(mats[o+5], mats[o+6], mats[o+7]); }
+
+// ── light helpers ──────────────────────────────────────────
+int lightCount() { return lights.length() / 16; }
+
+struct LightSample {
+    vec3 emission;
+    vec3 shadowOrigin;
+    vec3 shadowDir;
+    float shadowDist;
+};
+
+LightSample evalLight(int li, vec3 hitPos, vec3 hitNrm) {
+    LightSample ls;
+    ls.emission = vec3(0);
+    ls.shadowDist = 1e30;
+    int off = li * 16;
+    int   ltype = floatBitsToInt(lights[off]);
+    float intensity = lights[off+1];
+    float radius    = lights[off+2];
+    float coneCos   = lights[off+3];
+    vec3  lpos = vec3(lights[off+4], lights[off+5], lights[off+6]);
+    vec3  ldir = vec3(lights[off+8], lights[off+9], lights[off+10]);
+    vec3  lcol = vec3(lights[off+12], lights[off+13], lights[off+14]);
+
+    vec3 toLight;
+    float dist;
+    float nDotL;
+
+    if (ltype == 0) {
+        // directional
+        nDotL = dot(hitNrm, -ldir);
+        if (nDotL <= 0.0) return ls;
+        toLight = -ldir;
+        dist = 1e30;
+        ls.shadowDist = 1e30;
+    } else {
+        toLight = lpos - hitPos;
+        dist = length(toLight);
+        if (dist < 1e-4) return ls;
+        toLight /= dist;
+        nDotL = dot(hitNrm, toLight);
+        if (nDotL <= 0.0) return ls;
+        float att = 1.0 / (1.0 + dist*dist);
+        float atten = att;
+        if (ltype == 2) {
+            float cosA = -dot(toLight, ldir);
+            float t = clamp((cosA - coneCos + 0.04) / 0.04, 0.0, 1.0);
+            atten *= t * t * (3.0 - 2.0 * t);
+            if (atten <= 0.0) return ls;
+        }
+        ls.shadowDist = dist - 0.001;
+        lcol *= atten;
+    }
+    ls.emission = lcol * intensity * nDotL;
+    ls.shadowOrigin = hitPos + hitNrm * 0.001;
+    ls.shadowDir = toLight;
+    return ls;
+}
+
+// ── BSDF sampling ──────────────────────────────────────────
+vec3 localToWorld(vec3 local, vec3 n) {
+    vec3 up = abs(n.y) < 0.999 ? vec3(0,1,0) : vec3(1,0,0);
+    vec3 tangent = normalize(cross(up, n));
+    vec3 bitangent = cross(n, tangent);
+    return tangent * local.x + bitangent * local.y + n * local.z;
+}
+
+float ggxDistribution(float hDotN, float alpha) {
+    float a2 = alpha * alpha;
+    float d = hDotN * hDotN * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+float smithGeometry(float nDotV, float nDotL, float alpha) {
+    float k = (alpha+1.0)*(alpha+1.0)/8.0;
+    return (nDotV / (nDotV*(1.0-k)+k)) * (nDotL / (nDotL*(1.0-k)+k));
+}
+
+vec3 fresnelSchlick(float cosTheta, float metallic, vec3 albedo) {
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    float t = 1.0 - max(0.0, cosTheta);
+    float t5 = t*t*t*t*t;
+    return f0 + (1.0 - f0) * t5;
+}
+
+vec3 evaluateBsdf(vec3 n, vec3 inD, vec3 outD, vec3 albedo, float roughness, float metallic) {
+    float nDotIn  = abs(dot(n, inD));
+    float nDotOut = abs(dot(n, outD));
+    if (nDotIn < 1e-4 || nDotOut < 1e-4) return vec3(0);
+    float alpha = roughness * roughness;
+    vec3 h = normalize(inD + outD);
+    float hDotIn = abs(dot(h, inD));
+    float D = ggxDistribution(abs(dot(h, n)), alpha);
+    float G = smithGeometry(nDotIn, nDotOut, alpha);
+    vec3 F = fresnelSchlick(hDotIn, metallic, albedo);
+    vec3 spec = F * D * G / max(4.0 * nDotIn * nDotOut, 1e-6);
+    vec3 diff = albedo * (1.0 - metallic) * (1.0 - F) / PI;
+    return spec + diff;
+}
+
+float specBranchPdf(vec3 n, vec3 inD, vec3 outD, float alpha) {
+    vec3 h = normalize(inD + outD);
+    float nDotH = abs(dot(n, h));
+    float vDotH = abs(dot(inD, h));
+    return ggxDistribution(nDotH, alpha) * nDotH / max(4.0 * vDotH, 1e-6);
+}
+
+float diffBranchPdf(vec3 n, vec3 outD) {
+    return max(abs(dot(n, outD)), 0.0) / PI;
+}
+
+float sampleBsdf(vec3 n, vec3 inD, float roughness, float metallic, inout uint seed, out vec3 outD) {
+    float alpha = roughness * roughness;
+    float r1 = rand(seed);
+    float r2 = rand(seed);
+    float specW = 1.0 / (1.0 + (1.0 - metallic));
+    bool doSpec = r1 < specW;
+    if (doSpec) r1 /= specW; else r1 = (r1 - specW) / (1.0 - specW);
+
+    if (doSpec) {
+        float hDotV = sqrt((1.0 - r2) / (1.0 + (alpha*alpha - 1.0) * r2));
+        float sinTheta = sqrt(max(0.0, 1.0 - hDotV*hDotV));
+        float phi = 2.0 * PI * r1;
+        vec3 h = localToWorld(vec3(sinTheta*cos(phi), hDotV, sinTheta*sin(phi)), n);
+        float vDotH = abs(dot(inD, h));
+        if (vDotH < 1e-4) return 0.0;
+        outD = normalize(inD - 2.0 * vDotH * h);
+    } else {
+        float cosTheta = sqrt(1.0 - r2);
+        float sinTheta = sqrt(r2);
+        float phi = 2.0 * PI * r1;
+        vec3 dir = localToWorld(vec3(sinTheta*cos(phi), cosTheta, sinTheta*sin(phi)), n);
+        float ndl = dot(dir, n);
+        if (ndl < 0.0) { dir = -dir; ndl = -ndl; }
+        outD = dir;
+    }
+
+    float ps = specBranchPdf(n, inD, outD, alpha);
+    float pd = diffBranchPdf(n, outD);
+    return specW * ps + (1.0 - specW) * pd;
+}
+
+// ── tonemappers ─────────────────────────────────────────────
+vec3 acesTonemap(vec3 x) {
+    float a = 2.51; float b = 0.03; float c = 2.43; float d = 0.59; float e = 0.14;
+    return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0);
+}
+
+vec3 agxTonemap(vec3 x) {
+    vec3 AgXinci = vec3(0.842479062253094, 0.0423508496788928, 0.0423508496788928);
+    vec3 AgXincf = vec3(0.0784335999999992, 0.878468636469772, 0.0784335999999992);
+    vec3 AgXoutc = vec3(0.842479062253094, 0.0423508496788928, 0.0423508496788928);
+    vec3 AgXoutf = vec3(0.0784335999999992, 0.878468636469772, 0.0784335999999992);
+
+    x = max(x, 0.0);
+    vec3 x2 = x * x;
+    vec3 num = AgXinci * x2 + AgXincf * x;
+    vec3 den = x2 + AgXoutc * x + AgXoutf;
+    x = num / den;
+    return clamp(x, 0.0, 1.0);
+}
+
+vec3 applyTonemap(vec3 x, int mode) {
+    if (mode == 1) return acesTonemap(x);
+    if (mode == 2) return agxTonemap(x);
+    return clamp(x, 0.0, 1.0);
+}
+
+vec3 adjustSaturation(vec3 c, float s) {
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return mix(vec3(luma), c, s);
+}
+
+// ── main ───────────────────────────────────────────────────
+void main() {
+    int px = int(gl_GlobalInvocationID.x);
+    int py = int(gl_GlobalInvocationID.y);
+    int W = pc.meta.x;
+    int H = pc.meta.y;
+    if (px >= W || py >= H) return;
+
+    int frameCount = pc.meta.z;
+    int maxBounces = pc.meta.w;
+    float fovY = pc.camParams.x;
+    float aspect = pc.camParams.y;
+
+    // seed RNG from pixel + frame
+    uint seed = pcg(uint(px + py * W + frameCount * W * H));
+
+    // generate camera ray
+    float jx = halton(frameCount, 2) - 0.5;
+    float jy = halton(frameCount, 3) - 0.5;
+    float u = ((float(px) + jx) / float(W)) * 2.0 - 1.0;
+    float v = 1.0 - ((float(py) + jy) / float(H)) * 2.0;
+    float tanHalf = tan(fovY * 0.5);
+    vec3 dir = normalize(pc.camForward.xyz + pc.camRight.xyz * u * aspect * tanHalf
+                              + pc.camUp.xyz * v * tanHalf);
+    vec3 orig = pc.camPos.xyz;
+
+    vec3 throughput = vec3(1.0);
+    vec3 radiance = vec3(0.0);
+    vec3 curO = orig;
+    vec3 curD = dir;
+
+    for (int bounce = 0; bounce <= maxBounces; bounce++) {
+        Hit h = traverseBVH(curO.x, curO.y, curO.z, curD.x, curD.y, curD.z);
+        if (h.triIdx < 0) {
+            radiance += throughput * texture(envCubemap, curD).rgb;
+            break;
+        }
+
+        int to = h.triIdx * 28;
+        vec3 n0 = vec3(tris[to+3], tris[to+4], tris[to+5]);
+        vec3 n1 = vec3(tris[to+11],tris[to+12],tris[to+13]);
+        vec3 n2 = vec3(tris[to+19],tris[to+20],tris[to+21]);
+        vec3 shadingN = normalize(n0 * h.w + n1 * h.u + n2 * h.v);
+        int matIdx = floatBitsToInt(tris[to+24]);
+
+        float nDotD = dot(shadingN, curD);
+        if (nDotD > 0.0) shadingN = -shadingN;
+
+        vec2 uv0 = vec2(tris[to+6], tris[to+7]);
+        vec2 uv1 = vec2(tris[to+14], tris[to+15]);
+        vec2 uv2 = vec2(tris[to+22], tris[to+23]);
+        vec2 hitUv = uv0 * h.w + uv1 * h.u + uv2 * h.v;
+        vec3 albedo = sampleMaterialDiffuse(matIdx, hitUv);
+        float roughness = getRoughness(matIdx);
+        float metallic  = getMetallic(matIdx);
+
+        vec3 hx = curO + curD * h.t;
+
+        radiance += throughput * getEmissive(matIdx);
+
+        // NEE: evaluate all lights directly (no random selection, no pdf division)
+        int lc = lightCount();
+        for (int li = 0; li < lc; li++) {
+            LightSample ls = evalLight(li, hx, shadingN);
+            if (ls.emission == vec3(0.0)) continue;
+            if (shadowTest(ls.shadowOrigin.x, ls.shadowOrigin.y, ls.shadowOrigin.z,
+                           ls.shadowDir.x, ls.shadowDir.y, ls.shadowDir.z, ls.shadowDist))
+                continue;
+            vec3 bsdf = evaluateBsdf(shadingN, curD, ls.shadowDir, albedo, roughness, metallic);
+            radiance += throughput * ls.emission * bsdf;
+        }
+
+        // BSDF sample — use full mixture PDF for unbiased estimator
+        vec3 newDir;
+        float bsdfSample = sampleBsdf(shadingN, curD, roughness, metallic, seed, newDir);
+        if (bsdfSample <= 0.0) break;
+
+        float alpha = roughness * roughness;
+        float specW = 1.0 / (1.0 + (1.0 - metallic));
+        float ps = specBranchPdf(shadingN, curD, newDir, alpha);
+        float pd = diffBranchPdf(shadingN, newDir);
+        float fullPdf = specW * ps + (1.0 - specW) * pd;
+
+        vec3 bsdf = evaluateBsdf(shadingN, curD, newDir, albedo, roughness, metallic);
+        float cosTerm = abs(dot(newDir, shadingN));
+        throughput *= bsdf * cosTerm / max(fullPdf, 1e-6);
+
+        if (dot(throughput, throughput) < 1e-12) break;
+
+        // clamp throughput to prevent firefly explosion
+        float maxComp = max(throughput.x, max(throughput.y, throughput.z));
+        if (maxComp > 4.0) throughput *= 4.0 / maxComp;
+
+        // Russian roulette
+        if (bounce >= 2) {
+            float rrComp = max(throughput.x, max(throughput.y, throughput.z));
+            if (rand(seed) > rrComp) break;
+            throughput /= rrComp;
+        }
+
+        curO = hx + shadingN * 0.001;
+        curD = newDir;
+    }
+
+    int tmMode = int(pc.camParams.w);
+    float sat = pc.camParams.z;
+
+    // tonemap each sample before accumulation for consistent progressive averaging
+    vec3 tm = adjustSaturation(applyTonemap(radiance, tmMode), sat);
+
+    // progressive accumulation
+    vec3 old = imageLoad(outputImage, ivec2(px, py)).rgb;
+    vec3 accum;
+    if (frameCount == 0) {
+        accum = tm;
+    } else {
+        float t = 1.0 / float(frameCount + 1);
+        accum = mix(old, tm, t);
+    }
+    imageStore(outputImage, ivec2(px, py), vec4(accum, 1.0));
+}

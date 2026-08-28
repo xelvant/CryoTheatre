@@ -1,0 +1,42 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D bloomOut;
+layout(set = 0, binding = 1) uniform sampler2D bloomIn;
+
+layout(push_constant) uniform PC {
+    vec2 texelSize;
+    vec2 pad;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(bloomOut);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) * 2.0 * pc.texelSize;
+    vec2 t = pc.texelSize;
+
+    // 13-tap box (COD Advanced Warfare bloom downsample pattern)
+    vec3 a = texture(bloomIn, uv + vec2(-2, -2) * t).rgb;
+    vec3 b = texture(bloomIn, uv + vec2( 0, -2) * t).rgb;
+    vec3 c = texture(bloomIn, uv + vec2( 2, -2) * t).rgb;
+    vec3 d = texture(bloomIn, uv + vec2(-1, -1) * t).rgb;
+    vec3 e = texture(bloomIn, uv + vec2( 1, -1) * t).rgb;
+    vec3 f = texture(bloomIn, uv + vec2(-2,  0) * t).rgb;
+    vec3 g = texture(bloomIn, uv                  ).rgb;
+    vec3 h = texture(bloomIn, uv + vec2( 2,  0) * t).rgb;
+    vec3 i = texture(bloomIn, uv + vec2(-1,  1) * t).rgb;
+    vec3 j = texture(bloomIn, uv + vec2( 1,  1) * t).rgb;
+    vec3 k = texture(bloomIn, uv + vec2(-2,  2) * t).rgb;
+    vec3 l = texture(bloomIn, uv + vec2( 0,  2) * t).rgb;
+    vec3 m = texture(bloomIn, uv + vec2( 2,  2) * t).rgb;
+
+    vec3 center = (d + e + i + j) * 0.125;
+    vec3 corners = (a + c + k + m) * 0.03125;
+    vec3 edges   = (b + f + h + l) * 0.0625;
+    vec3 result  = center + corners + edges + g * 0.125;
+
+    imageStore(bloomOut, coord, vec4(result, 1.0));
+}

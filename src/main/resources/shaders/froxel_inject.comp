@@ -1,0 +1,151 @@
+// FROXEL_INJECT.COMP
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray shadowMap;
+
+layout(set = 0, binding = 1) uniform LightViewProjUbo {
+    mat4 lightViewProj[4];
+    vec4 cascadeSplits;
+    mat4 spLightViewProjs[4];
+    vec4 spShadowLayers;
+} shadowMatrix;
+
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image3D froxelOut;
+
+layout(binding = 3) uniform VolumetricUbo {
+    mat4 invViewProj;
+    vec3 cameraPos; float _pad0;
+    vec3 lightDir; float lightIntensity;
+    vec3 lightColor; float fogDensity;
+    vec3 froxelDim; float nearPlane;
+    float farPlane; float scatteringG; int spotLightCount; float _pad1;
+} pc;
+
+struct SpotLight {
+    vec3 position;
+    float coneCos;
+    vec3 direction;
+    float radius;
+    vec3 color;
+    float intensity;
+};
+
+layout(std430, binding = 5) readonly buffer SpotLights {
+    SpotLight spots[];
+};
+
+const float PI = 3.14159265359;
+
+// Non-linear depth slicing: more resolution near camera
+float sliceToDepth(float sliceIndex, float sliceCount) {
+    float t = sliceIndex / sliceCount;
+    return pc.nearPlane * pow(pc.farPlane / pc.nearPlane, t);
+}
+
+vec3 froxelToWorld(ivec3 coord, vec3 dim) {
+    vec2 uv = (vec2(coord.xy) + 0.5) / dim.xy;
+    float depth = sliceToDepth(float(coord.z) + 0.5, dim.z);
+
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 clipNear = vec4(ndc.x, ndc.y, 0.0, 1.0);
+    vec4 worldNear = pc.invViewProj * clipNear;
+    worldNear /= worldNear.w;
+
+    vec3 rayDir = normalize(worldNear.xyz - pc.cameraPos);
+    return pc.cameraPos + rayDir * depth;
+}
+
+int chooseCascade(vec3 worldPos) {
+    float d = length(pc.cameraPos - worldPos);
+    if (d <= shadowMatrix.cascadeSplits.x) return 0;
+    if (d <= shadowMatrix.cascadeSplits.y) return 1;
+    if (d <= shadowMatrix.cascadeSplits.z) return 2;
+    return 3;
+}
+
+float sampleShadow(vec3 worldPos) {
+    int cascade = chooseCascade(worldPos);
+    vec4 lsPos = shadowMatrix.lightViewProj[cascade] * vec4(worldPos, 1.0);
+    vec3 proj = lsPos.xyz / lsPos.w;
+    proj.xy = proj.xy * 0.5 + 0.5;
+
+    if (proj.z > 1.0 || proj.z < 0.0 || any(lessThan(proj.xy, vec2(0.0))) || any(greaterThan(proj.xy, vec2(1.0))))
+    return 1.0;
+
+    float shadowDepth = texture(shadowMap, vec3(proj.xy, float(cascade))).r;
+    return proj.z - 0.002 > shadowDepth ? 0.0 : 1.0;
+}
+
+float sampleSpotShadow(vec3 worldPos, int spotIndex) {
+    int layer = int(shadowMatrix.spShadowLayers[spotIndex]);
+    if (layer < 0) return 1.0;
+    mat4 lvp = shadowMatrix.spLightViewProjs[spotIndex];
+    vec4 lsPos = lvp * vec4(worldPos, 1.0);
+    vec3 proj = lsPos.xyz / lsPos.w;
+    proj.xy = proj.xy * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.z < 0.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0)
+        return 1.0;
+    float shadowDepth = texture(shadowMap, vec3(proj.xy, float(layer))).r;
+    return proj.z - 0.002 > shadowDepth ? 0.0 : 1.0;
+}
+
+// Henyey-Greenstein phase function
+float phaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = 1.0 + g2 - 2.0 * g * cosTheta;
+    return (1.0 - g2) / (4.0 * PI * pow(max(denom, 0.0001), 1.5));
+}
+
+void main() {
+    ivec3 dim = ivec3(pc.froxelDim);
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (coord.x >= dim.x || coord.y >= dim.y) return;
+
+    for (int z = 0; z < dim.z; z++) {
+        ivec3 c = ivec3(coord.x, coord.y, z);
+        vec3 worldPos = froxelToWorld(c, pc.froxelDim);
+
+        vec3 viewDir = normalize(pc.cameraPos - worldPos);
+        float distFromCam = length(worldPos - pc.cameraPos);
+        float distAtten = exp(-distFromCam * pc.fogDensity * 0.01);
+        vec3 scattered = vec3(0.0);
+
+        // Directional light contribution
+        float shadow = sampleShadow(worldPos);
+        vec3 toDirLight = normalize(-pc.lightDir);
+        float cosTheta = dot(viewDir, toDirLight);
+        float phase = phaseHG(cosTheta, pc.scatteringG);
+        scattered += pc.lightColor * pc.lightIntensity * shadow * phase * pc.fogDensity * distAtten;
+
+        // Spotlight contributions for godrays
+        for (int i = 0; i < pc.spotLightCount; i++) {
+            SpotLight sp = spots[i];
+            vec3 toLight = sp.position - worldPos;
+            float dist = length(toLight);
+            if (dist > sp.radius) continue;
+            vec3 L = toLight / max(dist, 0.0001);
+
+            // Cone test
+            float cosAngle = dot(-L, sp.direction);
+            if (cosAngle < sp.coneCos) continue;
+
+            float coneAtten = smoothstep(sp.coneCos, sp.coneCos + 0.02, cosAngle);
+            float distSq = dist * dist;
+            float radiusSq = sp.radius * sp.radius;
+            float windowing = clamp(1.0 - (distSq * distSq) / (radiusSq * radiusSq), 0.0, 1.0);
+            float falloff = (windowing * windowing) / (distSq + 1.0);
+
+            float spShadow = sampleSpotShadow(worldPos, i);
+            float spPhase = phaseHG(cosTheta, pc.scatteringG);
+            float coneSolidAngle = 2.0 * PI * (1.0 - sp.coneCos);
+            float concentration = max(coneSolidAngle, 0.01);
+
+            scattered += sp.color * sp.intensity * falloff * coneAtten * spShadow * spPhase * pc.fogDensity * distAtten / concentration;
+        }
+
+        scattered = min(scattered, vec3(2.0));
+        imageStore(froxelOut, c, vec4(scattered, pc.fogDensity));
+    }
+}

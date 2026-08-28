@@ -1,0 +1,59 @@
+// NEIGHBOURHOOD_RECONSTRUCT.COMP
+// Propagates velocity from moving pixels to nearby zero-velocity pixels using depth-weighted
+// 3x3 neighbourhood sampling. Handles silhouette edges and disoccluded regions where
+// background pixels adjacent to moving foreground should inherit motion.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rg16f) readonly uniform image2D velocityIn;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+layout(set = 0, binding = 2, rg16f) writeonly uniform image2D velocityOut;
+
+layout(push_constant) uniform PC {
+    vec2 screenSize;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(velocityOut);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 centerVel = imageLoad(velocityIn, coord).xy;
+    float centerMagSq = dot(centerVel, centerVel);
+
+    if (centerMagSq > 0.000001) {
+        imageStore(velocityOut, coord, vec4(centerVel, 0.0, 0.0));
+        return;
+    }
+
+    float centerDepth = texelFetch(depthTex, coord, 0).r;
+
+    vec2 bestVel = vec2(0.0);
+    float bestScore = -1.0;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 neighbor = coord + ivec2(dx, dy);
+            if (neighbor.x < 0 || neighbor.y < 0 || neighbor.x >= size.x || neighbor.y >= size.y) continue;
+
+            vec2 nv = imageLoad(velocityIn, neighbor).xy;
+            float nMagSq = dot(nv, nv);
+            if (nMagSq < 0.000001) continue;
+
+            float nd = texelFetch(depthTex, neighbor, 0).r;
+            float depthDiff = abs(centerDepth - nd);
+            float depthWeight = exp(-depthDiff * 200.0);
+
+            float score = nMagSq * depthWeight;
+            if (score > bestScore) {
+                bestScore = score;
+                bestVel = nv;
+            }
+        }
+    }
+
+    imageStore(velocityOut, coord, vec4(bestVel, 0.0, 0.0));
+}

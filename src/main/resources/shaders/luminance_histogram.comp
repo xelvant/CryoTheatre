@@ -1,0 +1,34 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D hdrColor;
+layout(std430, binding = 1) buffer HistogramBuffer {
+    uint bins[256];
+};
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+} pc;
+
+const float LOG_LUM_MIN = -8.0;
+const float LOG_LUM_MAX = 8.0;
+const float LOG_LUM_RANGE = LOG_LUM_MAX - LOG_LUM_MIN;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= pc.width || coord.y >= pc.height) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(pc.width, pc.height);
+    vec3 color = texture(hdrColor, uv).rgb;
+
+    float luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    luminance = max(luminance, 1e-5); // avoid log2(0)
+
+    float logLum = clamp(log2(luminance), LOG_LUM_MIN, LOG_LUM_MAX);
+    float normalized = (logLum - LOG_LUM_MIN) / LOG_LUM_RANGE;
+    uint binIndex = uint(clamp(normalized * 255.0, 0.0, 255.0));
+
+    atomicAdd(bins[binIndex], 1u);
+}

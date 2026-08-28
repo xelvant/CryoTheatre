@@ -1,0 +1,42 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D bloomOut;
+layout(set = 0, binding = 1) uniform sampler2D bloomIn;
+
+layout(push_constant) uniform PC {
+    vec2 uvScale;
+    float intensity;
+    float pad;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(bloomOut);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    vec2 scaledUv = (uv - 0.5) * pc.uvScale + 0.5;
+    if (scaledUv.x < 0.0 || scaledUv.x > 1.0 || scaledUv.y < 0.0 || scaledUv.y > 1.0) return;
+
+    // radius in the SOURCE (smaller) mip's texel space
+    vec2 texel = pc.uvScale / vec2(size);
+
+    vec3 c  = texture(bloomIn, scaledUv).rgb;
+    vec3 n  = texture(bloomIn, scaledUv + vec2( 0,  1) * texel).rgb;
+    vec3 s  = texture(bloomIn, scaledUv + vec2( 0, -1) * texel).rgb;
+    vec3 e  = texture(bloomIn, scaledUv + vec2( 1,  0) * texel).rgb;
+    vec3 w  = texture(bloomIn, scaledUv + vec2(-1,  0) * texel).rgb;
+    vec3 ne = texture(bloomIn, scaledUv + vec2( 1,  1) * texel).rgb;
+    vec3 nw = texture(bloomIn, scaledUv + vec2(-1,  1) * texel).rgb;
+    vec3 se = texture(bloomIn, scaledUv + vec2( 1, -1) * texel).rgb;
+    vec3 sw = texture(bloomIn, scaledUv + vec2(-1, -1) * texel).rgb;
+
+    // 3x3 tent: center weighted 4x, edges 2x, corners 1x, normalized by 16
+    vec3 high = (c * 4.0 + (n + s + e + w) * 2.0 + (ne + nw + se + sw)) / 16.0;
+    high *= pc.intensity;
+
+    vec3 low = imageLoad(bloomOut, coord).rgb;
+    imageStore(bloomOut, coord, vec4(low + high, 1.0));
+}

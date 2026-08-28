@@ -1,0 +1,75 @@
+// LUMINANCE_REDUCE.COMP
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer HistogramBuffer {
+    uint bins[256];
+};
+layout(std430, binding = 1) buffer LuminanceBuffer {
+    float avgLuminance;
+};
+
+layout(push_constant) uniform PushConstants {
+    int totalPixels;
+    float deltaTime;
+} pc;
+
+const float LOG_LUM_MIN = -8.0;
+const float LOG_LUM_MAX = 8.0;
+const float LOG_LUM_RANGE = LOG_LUM_MAX - LOG_LUM_MIN;
+const float TRIM_LOW = 0.10;
+const float TRIM_HIGH = 0.10;
+const float TAU = 1.0; // adaptation time constant (~2-4s perceptual settle)
+
+shared uint localSum;
+
+void main() {
+    uint idx = gl_LocalInvocationID.x;
+
+    // Single-thread pass: simplest correct implementation first (256 bins is cheap sequentially)
+    if (idx == 0) {
+        uint total = 0u;
+        for (int i = 0; i < 256; i++) total += bins[i];
+
+        if (total == 0u) {
+            // no change if nothing rendered (avoid div by zero)
+            return;
+        }
+
+        uint lowCutoff = uint(float(total) * TRIM_LOW);
+        uint highCutoff = uint(float(total) * (1.0 - TRIM_HIGH));
+
+        uint running = 0u;
+        float weightedLogSum = 0.0;
+        uint countedPixels = 0u;
+
+        for (int i = 0; i < 256; i++) {
+            uint binCount = bins[i];
+            uint prevRunning = running;
+            running += binCount;
+
+            // Determine how much of this bin falls within [lowCutoff, highCutoff]
+            uint rangeStart = max(prevRunning, lowCutoff);
+            uint rangeEnd = min(running, highCutoff);
+
+            if (rangeEnd > rangeStart) {
+                uint countedInBin = rangeEnd - rangeStart;
+                float binCenterNormalized = (float(i) + 0.5) / 256.0;
+                float binLogLum = LOG_LUM_MIN + binCenterNormalized * LOG_LUM_RANGE;
+                weightedLogSum += binLogLum * float(countedInBin);
+                countedPixels += countedInBin;
+            }
+
+            bins[i] = 0u; // clear for next frame
+        }
+
+        float newLogLum = countedPixels > 0u ? (weightedLogSum / float(countedPixels)) : 0.0;
+        float newLuminance = exp2(newLogLum);
+
+        float prevLuminance = avgLuminance;
+        float blend = 1.0 - exp(-pc.deltaTime / TAU);
+        avgLuminance = mix(prevLuminance, newLuminance, clamp(blend, 0.0, 1.0));
+    }
+}
